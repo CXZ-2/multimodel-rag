@@ -6,6 +6,7 @@ from backend.config import settings
 from backend.models.schemas import UploadResponse
 from backend.models.database import get_db
 from backend.models.documents import Document
+from backend.core.documents.file_utils import document_filename
 
 router = APIRouter()
 
@@ -15,7 +16,8 @@ MAX_SIZE = settings.MAX_UPLOAD_SIZE_MB * 1024 * 1024
 @router.post("/upload", response_model=UploadResponse)
 async def upload_pdf(file: UploadFile = File(...), db: AsyncSession = Depends(get_db)):
     """上传文件，保存后异步派发 Celery 任务处理"""
-    contents = await file.read()
+    file.filename = document_filename(file.filename)
+    contents = await file.read(MAX_SIZE + 1)
     if len(contents) > MAX_SIZE:
         raise HTTPException(
             status_code=413,
@@ -41,11 +43,11 @@ async def upload_pdf(file: UploadFile = File(...), db: AsyncSession = Depends(ge
     db.add(doc)
     await db.commit()
 
-    from backend.core.tasks import process_document
-    process_document.delay(str(doc_id), file_path)
+    from backend.core.documents.document_lifecycle import dispatch_document
+    dispatched = await dispatch_document(doc, db)
 
     return UploadResponse(
-        message="文件已接收，后台处理中",
+        message="文件已接收，后台处理中" if dispatched else "文件已保存，但任务派发失败，请到文档管理重试",
         doc_id=str(doc_id),
         collection_id="default",
         text_chunks=0,

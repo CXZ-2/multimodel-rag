@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
-import { Upload, Button, Typography, message, Tag, Space } from "antd";
+import { Upload, Button, Typography, message, Tag, Space, Segmented, Pagination } from "antd";
 import {
   InboxOutlined,
   CheckCircleOutlined,
@@ -11,15 +11,18 @@ import {
   SyncOutlined,
   DeleteOutlined,
   GlobalOutlined,
+  FolderOpenOutlined,
+  ReloadOutlined,
 } from "@ant-design/icons";
 import type { UploadProps } from "antd";
 import { uploadDocuments, getDocumentStatus, type DocumentInfo } from "../services/api";
-import Sidebar from "../components/Sidebar";
-import CrawlModal from "../components/CrawlModal";
+import Sidebar from "../components/layout/Sidebar";
 import { STATUS_MAP } from "../constants";
 
 const { Dragger } = Upload;
 const { Title, Text } = Typography;
+const TERMINAL_STATUSES = ["done", "failed", "dispatch_failed", "delete_failed", "needs_reindex"];
+const isFailed = (doc: DocumentInfo) => ["failed", "dispatch_failed", "delete_failed"].includes(doc.status);
 
 export default function UploadPage() {
   const navigate = useNavigate();
@@ -31,7 +34,25 @@ export default function UploadPage() {
       return saved ? JSON.parse(saved) : [];
     } catch { return []; }
   });
-  const [crawlOpen, setCrawlOpen] = useState(false);
+  const [resultGroup, setResultGroup] = useState<"all" | "failed">("all");
+  const [resultPage, setResultPage] = useState(1);
+  const [refreshing, setRefreshing] = useState(false);
+
+  async function refreshResults(rows: DocumentInfo[]) {
+    setRefreshing(true);
+    try {
+      for (let start = 0; start < rows.length; start += 7) {
+        const updated = await Promise.all(rows.slice(start, start + 7).map(async (doc) => {
+          try { return { ...doc, ...await getDocumentStatus(doc.id) }; }
+          catch { return doc; }
+        }));
+        const updates = new Map(updated.map((doc) => [doc.id, doc]));
+        setResults((current) => current.map((doc) => updates.get(doc.id) || doc));
+      }
+    } finally { setRefreshing(false); }
+  }
+
+  useEffect(() => { void refreshResults(results.filter(isFailed)); }, []);
 
   // Persist results to localStorage
   useEffect(() => {
@@ -40,7 +61,7 @@ export default function UploadPage() {
 
   // Poll status for in-progress documents
   useEffect(() => {
-    const pending = results.filter((d) => !["done", "failed"].includes(d.status));
+    const pending = results.filter((d) => !TERMINAL_STATUSES.includes(d.status));
     if (!pending.length) return;
     const timer = setInterval(async () => {
       const updated = await Promise.all(
@@ -51,47 +72,73 @@ export default function UploadPage() {
           } catch { return d; }
         })
       );
-      setResults(updated);
+      const updates = new Map(updated.map((doc) => [doc.id, doc]));
+      setResults((current) => current.map((doc) => updates.get(doc.id) || doc));
     }, 2000);
     return () => clearInterval(timer);
   }, [results]);
 
-  const handleUpload: UploadProps["customRequest"] = async (options) => {
-    const files = (Array.isArray(options.file) ? options.file : [options.file]) as File[];
+  const handleUpload = async (files: File[]) => {
+    const supported = files.filter((file) => /\.(pdf|docx)$/i.test(file.name));
+    if (supported.length !== files.length) message.warning("仅支持 PDF 和 Word docx，已跳过其他格式");
+    if (!supported.length) return;
+    files = supported;
     setUploading(true);
     setResults([]);
+    setResultPage(1);
+    setResultGroup("all");
+    const docs: DocumentInfo[] = [];
     try {
-      const docs = await uploadDocuments(files);
-      setResults(docs);
-      message.success(`${docs.length} 个文件已提交处理`);
-      options.onSuccess?.(docs);
+      for (let start = 0; start < files.length; start += 20) {
+        const batch = await uploadDocuments(files.slice(start, start + 20));
+        docs.push(...batch);
+        setResults((current) => [...current, ...batch]);
+      }
+      const failed = docs.filter((d) => d.status === "dispatch_failed").length;
+      if (failed) message.warning(`${failed} 个文件派发失败，文件已保存，请到知识库管理重试`);
+      else message.success(`${docs.length} 个文件已提交处理`);
     } catch (e: any) {
       const msg = e?.response?.data?.detail ?? e?.message ?? "上传失败";
-      message.error(msg);
-      options.onError?.(e);
+      message.error(docs.length ? `已有${docs.length}个文件提交，后续上传失败：${msg}` : msg);
     } finally {
       setUploading(false);
     }
   };
 
+  const uploadProps: UploadProps = {
+    accept: ".pdf,.docx",
+    multiple: true,
+    showUploadList: false,
+    disabled: uploading,
+    beforeUpload: (file, fileList) => {
+      if (file === fileList[0]) void handleUpload(fileList as File[]);
+      return false;
+    },
+  };
+
   const doneCount = results.filter((d) => d.status === "done").length;
-  const failedCount = results.filter((d) => d.status === "failed").length;
-  const pendingCount = results.filter((d) => !["done", "failed"].includes(d.status)).length;
+  const failedCount = results.filter((d) => ["failed", "dispatch_failed", "delete_failed"].includes(d.status)).length;
+  const pendingCount = results.filter((d) => !TERMINAL_STATUSES.includes(d.status)).length;
+  const filteredResults = resultGroup === "failed" ? results.filter(isFailed) : results;
+  const visibleResults = filteredResults.slice((resultPage - 1) * 7, resultPage * 7);
+  useEffect(() => {
+    const lastPage = Math.max(1, Math.ceil(filteredResults.length / 7));
+    if (resultPage > lastPage) setResultPage(lastPage);
+  }, [filteredResults.length, resultPage]);
 
   return (
     <div className="app-shell">
       <Sidebar />
 
       {/* Main */}
-      <main className="app-main">
+      <main className="app-main document-page">
         <header className="app-header">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Text style={{ color: "var(--text-muted)", fontSize: 13 }}>文档管理</Text>
             <Text style={{ color: "var(--border)", fontSize: 13 }}>/</Text>
-            <Text style={{ color: "var(--text)", fontSize: 13, fontWeight: 600 }}>上传 PDF</Text>
+            <Text style={{ color: "var(--text)", fontSize: 13, fontWeight: 600 }}>上传文档</Text>
           </div>
           <Space size={8}>
-            <Button icon={<GlobalOutlined />} onClick={() => setCrawlOpen(true)}>网页爬取</Button>
             <Button
               type="primary"
               icon={<RocketOutlined />}
@@ -104,27 +151,30 @@ export default function UploadPage() {
 
         <div className="app-content">
           {/* Upload Card */}
-          <div className="upload-card">
+          <div className="upload-card upload-page-card">
             <div className="upload-card-header">
               <div>
                 <Text strong style={{ fontSize: 15, color: "var(--text)" }}>
-                  上传 PDF 文档
+                  上传文档
                 </Text>
                 <Text style={{ fontSize: 12, color: "var(--text-muted)", marginLeft: 10 }}>
-                  支持批量选择 · 拖拽多个文件 · 异步处理
+                  支持批量选择 · 文件夹上传 · 拖拽文件
                 </Text>
               </div>
-              <Tag color="blue" style={{ borderRadius: 6 }}>最大 500MB / 文件</Tag>
+              <Space>
+                <Tag color="blue" style={{ borderRadius: 6 }}>最大500MB / 文件</Tag>
+                <Upload {...uploadProps}>
+                  <Button type="primary" icon={<CloudUploadOutlined />} loading={uploading}>上传</Button>
+                </Upload>
+                <Upload {...uploadProps} directory>
+                  <Button icon={<FolderOpenOutlined />} disabled={uploading}>上传文件夹</Button>
+                </Upload>
+              </Space>
             </div>
 
             <div className="upload-card-body">
-              <Dragger
-                accept=".pdf,.docx,.pptx,.xlsx,.md,.html,.jpg,.jpeg,.png,.bmp,.webp"
-                multiple
-                maxCount={20}
-                showUploadList={false}
-                customRequest={handleUpload}
-                disabled={uploading}
+              {results.length === 0 && <Dragger
+                {...uploadProps}
                 className="custom-dragger"
               >
                 <InboxOutlined style={{
@@ -138,7 +188,7 @@ export default function UploadPage() {
                   color: "var(--text)",
                   margin: "12px 0 4px",
                 }}>
-                  点击或拖拽 PDF 文件到此区域
+                  点击或拖拽多个文档到此区域
                 </p>
                 <p style={{
                   fontSize: 12,
@@ -147,10 +197,10 @@ export default function UploadPage() {
                   maxWidth: 340,
                   margin: "0 auto",
                 }}>
-                  支持一次上传多个 PDF · 系统将异步完成
-                  文字提取、图片识别 (OCR)、数据清理、向量索引
+                  仅支持 PDF、Word docx 格式，可多选文件或使用“上传文件夹”，包含子文件夹。
+                  上传后系统自动解析、清洗并生成向量索引。
                 </p>
-              </Dragger>
+              </Dragger>}
 
               {/* Uploading indicator */}
               {uploading && (
@@ -195,7 +245,7 @@ export default function UploadPage() {
 
               {/* File Queue / Results */}
               {results.length > 0 && (
-                <div style={{ marginTop: 20 }}>
+                <div className="upload-results">
                   <div style={{
                     display: "flex",
                     alignItems: "center",
@@ -205,15 +255,18 @@ export default function UploadPage() {
                     <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                       {doneCount === results.length
                         ? <CheckCircleOutlined style={{ fontSize: 18, color: "#10b981" }} />
-                        : <LoadingOutlined style={{ fontSize: 18, color: "var(--primary)" }} />
+                        : pendingCount > 0 ? <LoadingOutlined style={{ fontSize: 18, color: "var(--primary)" }} />
+                        : <CloseCircleOutlined style={{ fontSize: 18, color: "#ef4444" }} />
                       }
                       <Text strong style={{ fontSize: 15, color: "var(--text)" }}>
                         {doneCount === results.length
                           ? `全部完成 · ${results.length} 个文件`
-                          : `处理中 · ${doneCount}/${results.length} 完成${failedCount > 0 ? ` · ${failedCount} 失败` : ""}`}
+                          : `${pendingCount > 0 ? "处理中" : "处理结束"} · ${doneCount}/${results.length} 完成${failedCount > 0 ? ` · ${failedCount} 失败` : ""}`}
                       </Text>
                     </div>
                     <Space size={8}>
+                      <Button size="small" icon={<ReloadOutlined />} loading={refreshing} disabled={uploading}
+                        onClick={() => void refreshResults(results)}>刷新状态</Button>
                       <Button
                         size="small"
                         onClick={() => navigate("/knowledge")}
@@ -231,9 +284,14 @@ export default function UploadPage() {
                     </Space>
                   </div>
 
-                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                    {results.map((doc) => {
+                  <Segmented options={[{ label: `全部（${results.length}）`, value: "all" },
+                    { label: `未成功（${failedCount}）`, value: "failed" }]} value={resultGroup}
+                    onChange={(value) => { setResultGroup(value as "all" | "failed"); setResultPage(1); }}
+                    style={{ alignSelf: "flex-start", marginBottom: 12 }} />
+                  <div className="document-list-scroll" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {visibleResults.map((doc) => {
                       const statusInfo = STATUS_MAP[doc.status] || STATUS_MAP.pending;
+                      const failed = ["failed", "dispatch_failed", "delete_failed"].includes(doc.status);
                       return (
                         <div
                           key={doc.id}
@@ -241,17 +299,17 @@ export default function UploadPage() {
                             background: "var(--bg-base)",
                             border: "1px solid var(--border-light)",
                             borderRadius: "var(--radius-sm)",
-                            padding: "12px 16px",
+                            padding: "8px 12px",
                             display: "flex",
                             alignItems: "center",
-                            gap: 12,
+                            gap: 10,
                           }}
                         >
                           <div style={{
                             width: 36,
                             height: 36,
                             borderRadius: 9,
-                            background: doc.status === "done" ? "#ecfdf5" : doc.status === "failed" ? "#fef2f2" : "#eff3ff",
+                            background: doc.status === "done" ? "#ecfdf5" : failed ? "#fef2f2" : "#eff3ff",
                             display: "flex",
                             alignItems: "center",
                             justifyContent: "center",
@@ -259,7 +317,7 @@ export default function UploadPage() {
                           }}>
                             {doc.status === "done" ? (
                               <CheckCircleOutlined style={{ color: "#10b981", fontSize: 16 }} />
-                            ) : doc.status === "failed" ? (
+                            ) : failed ? (
                               <CloseCircleOutlined style={{ color: "#ef4444", fontSize: 16 }} />
                             ) : (
                               <SyncOutlined spin style={{ color: "var(--primary)", fontSize: 16 }} />
@@ -267,7 +325,7 @@ export default function UploadPage() {
                           </div>
                           <div style={{ flex: 1, minWidth: 0 }}>
                             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                              <Text style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}>
+                              <Text className="upload-result-title" style={{ fontSize: 13, fontWeight: 500, color: "var(--text)" }}>
                                 {doc.filename}
                               </Text>
                               <Tag color={statusInfo.color} style={{ margin: 0, fontSize: 10 }}>
@@ -279,12 +337,12 @@ export default function UploadPage() {
                                 {doc.text_chunks} 个文本块 · {doc.image_count} 张图片
                               </Text>
                             )}
-                            {doc.status === "failed" && doc.error_message && (
-                              <Text type="danger" style={{ fontSize: 11 }}>
+                            {failed && doc.error_message && (
+                              <Text type="danger" ellipsis={{ tooltip: doc.error_message }} style={{ fontSize: 11, display: "block" }}>
                                 {doc.error_message}
                               </Text>
                             )}
-                            {!["done", "failed"].includes(doc.status) && (
+                            {!TERMINAL_STATUSES.includes(doc.status) && (
                               <Text style={{ fontSize: 11, color: "var(--text-muted)" }}>
                                 异步处理中...
                               </Text>
@@ -310,6 +368,10 @@ export default function UploadPage() {
                       );
                     })}
                   </div>
+                  <div className="document-pagination">
+                    <Pagination current={resultPage} pageSize={7} total={filteredResults.length} showSizeChanger={false}
+                      onChange={setResultPage} showTotal={(count) => `共${count}份`} />
+                  </div>
 
                 </div>
               )}
@@ -318,7 +380,6 @@ export default function UploadPage() {
         </div>
       </main>
 
-      <CrawlModal open={crawlOpen} onClose={() => setCrawlOpen(false)} />
     </div>
   );
 }

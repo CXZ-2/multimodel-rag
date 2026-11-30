@@ -1,0 +1,21 @@
+# 新克隆仓库的可移植构建配置，与根目录Compose显式合并。
+# 不引用已运行电脑的.qa目录，不携带固定的本机验收镜像。
+services:
+  minio:
+    image: multimodel-rag-minio:RELEASE.2023-03-20T20-16-18Z
+    build:
+      context: ./deploy/minio
+    command: [server, /minio_data, --console-address, ":9001"]
+  backend:
+    environment:
+      HF_ENDPOINT: https://huggingface.co
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      ANSWER_GROUNDING_ENABLED: "false"
+  celery-worker:
+    command: celery -A backend.core.celery_app worker --loglevel=warning --pool=solo
+    environment:
+      HF_ENDPOINT: https://huggingface.co
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      ANSWER_GROUNDING_ENABLED: "false"

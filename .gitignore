@@ -1,8 +1,18 @@
+# 私有配置：仅提交无密钥的示例。
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# 依赖和生成物。
 node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
 __pycache__/
 *.pyc
 .venv/
+.venv-rag/
 venv/
 *.egg-info/
 .vscode/
@@ -12,3 +22,39 @@ uploads/
 *.tmp.*
 .git-rewrite/
 .mcp.json
+
+.qa/
+
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.log
+*.log.*
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.7z
+*.partial
+
+# 本机切换配置含固定镜像和私有资料目录，公开模板位于deploy/。
+/docker-compose.override.yml
+
+# 实际交付包、正式法规及本机运行记录不上传。
+/server_transfer/*
+!/server_transfer/README.md
+/debug/*
+!/debug/README.md
+/docs/实施计划/
+/docs/验证附件/
+/docs/docs/

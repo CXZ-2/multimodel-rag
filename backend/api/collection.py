@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException
 from pymilvus import Collection, utility
-from backend.core import vectorstore
+from backend.core.retrieval import vectorstore
 from backend.models.schemas import CollectionInfo
 
 router = APIRouter()
