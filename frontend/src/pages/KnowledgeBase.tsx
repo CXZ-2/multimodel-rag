@@ -1,78 +1,103 @@
-import { useState, useEffect, useCallback } from "react";
-import { useNavigate, useLocation } from "react-router-dom";
+import { useState, useEffect, useCallback, useRef } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import {
-  Button, Table, Tag, Typography, Space, message, Upload, Drawer,
-  Empty, Popconfirm,
+  Button, Table, Tag, Typography, Space, message, Upload,
+  Empty, Popconfirm, Segmented, Pagination, Tooltip,
 } from "antd";
 import {
   CloudUploadOutlined, SearchOutlined, DatabaseOutlined,
   DeleteOutlined,
   FilePdfOutlined, ReloadOutlined,
+  FolderOpenOutlined,
   CheckCircleOutlined, CloseCircleOutlined, SyncOutlined,
   GlobalOutlined, PictureOutlined,
 } from "@ant-design/icons";
 import type { ColumnsType } from "antd/es/table";
-import { listDocuments, uploadDocuments, getDocumentStatus, deleteDocument, batchDeleteDocuments, type DocumentInfo } from "../services/api";
-import Sidebar from "../components/Sidebar";
-import CrawlModal from "../components/CrawlModal";
+import { listDocuments, uploadDocuments, getDocumentStatus, deleteDocument, batchDeleteDocuments, retryDocument, type DocumentInfo } from "../services/api";
+import Sidebar from "../components/layout/Sidebar";
 import { STATUS_MAP } from "../constants";
 
 const { Title, Text } = Typography;
+const canReprocess = (doc: DocumentInfo) => /\.(pdf|docx)$/i.test(doc.filename) && !["crawled", "video", "generated"].includes(doc.source_type || "");
+const disabledReason = "该历史来源已停用，仅支持查看和删除；重新处理仅适用于上传的 PDF／Word docx";
 
 export default function KnowledgeBase() {
   const navigate = useNavigate();
-  const location = useLocation();
+  const [params, setParams] = useSearchParams();
   const [docs, setDocs] = useState<DocumentInfo[]>([]);
   const [total, setTotal] = useState(0);
+  const requestedPage = Number(params.get("page"));
+  const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
+  const statusGroup = params.get("status") === "failed" ? "failed" : "all";
+  const setPage = (value: number) => setParams(previous => { const next = new URLSearchParams(previous); next.set("page", String(value)); return next; });
+  const setStatusGroup = (value: "all" | "failed") => setParams(previous => { const next = new URLSearchParams(previous); next.set("status", value); next.set("page", "1"); return next; });
+  const groupRef = useRef(statusGroup);
+  groupRef.current = statusGroup;
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  const fetchVersion = useRef(0);
   const [loading, setLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [selectedDoc, setSelectedDoc] = useState<DocumentInfo | null>(null);
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const [crawlOpen, setCrawlOpen] = useState(false);
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
 
   const fetchDocs = useCallback(async () => {
+    if (page !== pageRef.current || statusGroup !== groupRef.current) return;
+    const version = ++fetchVersion.current;
     setLoading(true);
     try {
-      const res = await listDocuments({ page_size: 50 });
+      const res = await listDocuments({ page, page_size: 7, status_group: statusGroup === "failed" ? "failed" : undefined });
+      if (version !== fetchVersion.current || page !== pageRef.current || statusGroup !== groupRef.current) return;
       setDocs(res.items);
       setTotal(res.total);
-    } catch { message.error("获取文档列表失败"); }
-    finally { setLoading(false); }
-  }, []);
+      const lastPage = Math.max(1, Math.ceil(res.total / 7));
+      if (page > lastPage) setPage(lastPage);
+    } catch { if (version === fetchVersion.current) message.error("获取文档列表失败"); }
+    finally { if (version === fetchVersion.current) setLoading(false); }
+  }, [page, statusGroup]);
 
   useEffect(() => { fetchDocs(); }, [fetchDocs]);
 
   // Poll status for in-progress docs (parallelized)
   useEffect(() => {
-    const pendingDocs = docs.filter((d) => !["done", "failed"].includes(d.status));
+    const pendingDocs = docs.filter((d) => !["done", "failed", "dispatch_failed", "delete_failed", "needs_reindex"].includes(d.status));
     if (!pendingDocs.length) return;
+    let active = true;
     const timer = setInterval(async () => {
       const results = await Promise.all(
         pendingDocs.map(async (d) => {
           try {
             const s = await getDocumentStatus(d.id);
             return s.status;
-          } catch { return d.status; }
+          } catch (e: any) { return e?.response?.status === 404 ? "deleted" : d.status; }
         })
       );
+      if (!active) return;
       const changed = results.some((s, i) => s !== pendingDocs[i].status);
       if (changed) fetchDocs();
     }, 2000);
-    return () => clearInterval(timer);
+    return () => { active = false; clearInterval(timer); };
   }, [docs, fetchDocs]);
 
-  const handleUpload = async (options: any) => {
-    const files = Array.isArray(options.file) ? options.file : [options.file];
+  const handleUpload = async (files: File[]) => {
+    const supported = files.filter((file) => /\.(pdf|docx)$/i.test(file.name));
+    if (supported.length !== files.length) message.warning("仅支持 PDF 和 Word docx，已跳过其他格式");
+    if (!supported.length) return;
+    files = supported;
     setUploading(true);
+    const res: DocumentInfo[] = [];
     try {
-      const res = await uploadDocuments(files);
-      message.success(`${res.length} 个文件已提交处理`);
+      for (let start = 0; start < files.length; start += 20) {
+        res.push(...await uploadDocuments(files.slice(start, start + 20)));
+        await fetchDocs();
+      }
+      const failed = res.filter((d) => d.status === "dispatch_failed").length;
+      if (failed) message.warning(`${failed} 个文件派发失败，文件已保存，请点击重试`);
+      else message.success(`${res.length} 个文件已提交处理`);
+      setPage(1);
       await fetchDocs();
-      options.onSuccess?.(res);
     } catch (e: any) {
-      message.error(e?.response?.data?.detail ?? "上传失败");
-      options.onError?.(e);
+      const detail = e?.response?.data?.detail ?? "上传失败";
+      message.error(res.length ? `已有${res.length}个文件提交，后续上传失败：${detail}` : detail);
     } finally {
       setUploading(false);
     }
@@ -80,8 +105,8 @@ export default function KnowledgeBase() {
 
   const handleDelete = async (id: string) => {
     try {
-      await deleteDocument(id);
-      message.success("已删除");
+      const res = await deleteDocument(id);
+      message.success(res.status === "deleted" ? "已删除并清理向量" : "正在删除，后台完成后列表会更新");
       fetchDocs();
     } catch { message.error("删除失败"); }
   };
@@ -90,12 +115,25 @@ export default function KnowledgeBase() {
     try {
       const ids = selectedRowKeys.map(String);
       const res = await batchDeleteDocuments(ids);
-      message.success(`已删除 ${res.deleted} 个文档`);
+      if (res.errors.length) message.error(res.errors.join("；"));
+      else message.success(`已删除 ${res.deleted} 个，正在删除 ${res.deleting} 个`);
       setSelectedRowKeys([]);
       fetchDocs();
     } catch { message.error("批量删除失败"); }
   };
 
+  const handleRetry = async (doc: DocumentInfo) => {
+    if (!canReprocess(doc) && doc.status !== "delete_failed") { message.info(disabledReason); return; }
+    try {
+      if (doc.status === "delete_failed") await handleDelete(doc.id);
+      else {
+        const updated = await retryDocument(doc.id);
+        if (updated.status === "dispatch_failed") message.error(updated.error_message || "任务派发失败，请检查服务连接");
+        else message.success("已提交重新处理");
+      }
+      await fetchDocs();
+    } catch (e: any) { message.error(e?.response?.data?.detail || "重试失败"); }
+  };
 
   const columns: ColumnsType<DocumentInfo> = [
     {
@@ -110,7 +148,7 @@ export default function KnowledgeBase() {
           );
         }
         return (
-          <a onClick={() => { setSelectedDoc(record); setDrawerOpen(true); }}>
+          <a href={`/knowledge/${record.id}`} onClick={(event) => { if (event.ctrlKey || event.metaKey || event.shiftKey) return; event.preventDefault(); navigate(`/knowledge/${record.id}`, { state: { returnTo: `/knowledge?page=${page}&status=${statusGroup}` } }); }}>
             <FilePdfOutlined style={{ marginRight: 8, color: "#ef4444" }} />
             {name}
           </a>
@@ -126,9 +164,11 @@ export default function KnowledgeBase() {
     },
     {
       title: "状态", dataIndex: "status", key: "status", width: 120,
-      render: (s: string) => {
+      render: (s: string, record: DocumentInfo) => {
         const m = STATUS_MAP[s] || STATUS_MAP.pending;
-        return <Tag color={m.color} icon={m.icon}>{m.label}</Tag>;
+        return <div><Tag color={m.color} icon={m.icon}>{m.label}</Tag>
+          {record.error_message && <Tooltip title={record.error_message}><Text type="danger" style={{ display: "block", maxWidth: 220, fontSize: 11 }} ellipsis>{record.error_message}</Text></Tooltip>}
+        </div>;
       },
     },
     {
@@ -146,24 +186,31 @@ export default function KnowledgeBase() {
     },
     {
       title: "上传时间", dataIndex: "uploaded_at", key: "uploaded_at", width: 160,
-      render: (t: string) => new Date(t).toLocaleString("zh-CN"),
+      render: (t: string) => formatTimestamp(t),
     },
     {
-      title: "操作", key: "actions", width: 80,
+      title: "操作", key: "actions", width: 140,
       render: (_: any, record: DocumentInfo) => (
+        <Space>
+        {["failed", "dispatch_failed", "delete_failed", "needs_reindex"].includes(record.status) && (
+          <Tooltip title={!canReprocess(record) && record.status !== "delete_failed" ? disabledReason : undefined}>
+            <span><Button size="small" disabled={!canReprocess(record) && record.status !== "delete_failed"} onClick={() => handleRetry(record)}>{record.status === "delete_failed" ? "重试删除" : "重试"}</Button></span>
+          </Tooltip>
+        )}
         <Popconfirm title="确认删除此文档？" onConfirm={() => handleDelete(record.id)}>
           <Button type="text" danger icon={<DeleteOutlined />} size="small" />
         </Popconfirm>
+        </Space>
       ),
     },
   ];
 
   return (
     <div className="app-shell">
-      <Sidebar statusText={`${total} 个文档`} />
+      <Sidebar statusText={`${total} 个${statusGroup === "failed" ? "未成功文档" : "文档"}`} />
 
       {/* Main */}
-      <main className="app-main">
+      <main className="app-main document-page">
         <header className="app-header">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Text style={{ color: "var(--text-muted)", fontSize: 13 }}>知识库</Text>
@@ -181,109 +228,54 @@ export default function KnowledgeBase() {
                 </Button>
               </Popconfirm>
             )}
-            <Upload accept=".pdf,.docx,.pptx,.xlsx,.md,.html,.jpg,.jpeg,.png,.bmp,.webp" multiple showUploadList={false} customRequest={handleUpload}>
+            <Upload accept=".pdf,.docx" multiple showUploadList={false} disabled={uploading}
+              beforeUpload={(file, fileList) => {
+                if (file === fileList[0]) void handleUpload(fileList as File[]);
+                return false;
+              }}>
               <Button type="primary" icon={<CloudUploadOutlined />} loading={uploading}>
-                批量上传
+                上传
               </Button>
             </Upload>
-            <Button icon={<GlobalOutlined />} onClick={() => setCrawlOpen(true)}>网页爬取</Button>
+            <Upload accept=".pdf,.docx" directory multiple showUploadList={false} disabled={uploading}
+              beforeUpload={(file, fileList) => {
+                if (file === fileList[0]) void handleUpload(fileList as File[]);
+                return false;
+              }}>
+              <Button icon={<FolderOpenOutlined />} disabled={uploading}>上传文件夹</Button>
+            </Upload>
             <Button icon={<ReloadOutlined />} onClick={fetchDocs}>刷新</Button>
           </Space>
         </header>
 
         <div className="app-content">
+          <Segmented options={[{ label: "全部文档", value: "all" }, { label: "未成功", value: "failed" }]}
+            value={statusGroup} onChange={(value) => { setStatusGroup(value as "all" | "failed"); }}
+            style={{ alignSelf: "flex-start", marginBottom: 14 }} />
+          <div className="document-list-scroll">
           <Table
             columns={columns}
             dataSource={docs}
             rowKey="id"
             loading={loading}
-            size="middle"
-            locale={{ emptyText: <Empty description="暂无文档，点击「批量上传」添加" /> }}
-            pagination={{ pageSize: 20, total, showSizeChanger: false }}
+            size="small"
+            locale={{ emptyText: <Empty description={statusGroup === "failed" ? "暂无未成功文档" : "暂无文档，点击「上传」添加"} /> }}
+            pagination={false}
             style={{ background: "#fff", borderRadius: "var(--radius)", overflow: "hidden" }}
             rowSelection={{
               selectedRowKeys,
               onChange: (keys) => setSelectedRowKeys(keys),
             }}
           />
+          </div>
+          <div className="document-pagination">
+            <Pagination current={page} pageSize={7} total={total} showSizeChanger={false} onChange={setPage}
+              showTotal={(count) => `共${count}份`} />
+          </div>
         </div>
       </main>
 
-      {/* Document Detail Drawer */}
-      <Drawer
-        title={selectedDoc?.filename}
-        open={drawerOpen}
-        onClose={() => setDrawerOpen(false)}
-        width={480}
-        extra={selectedDoc && (
-          <Popconfirm title="确认删除此文档？" onConfirm={() => { handleDelete(selectedDoc.id); setDrawerOpen(false); }}>
-            <Button danger icon={<DeleteOutlined />}>删除</Button>
-          </Popconfirm>
-        )}
-      >
-        {selectedDoc && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            <div style={{ display: "flex", gap: 12 }}>
-              <div style={{ flex: 1, background: "#f9fafb", borderRadius: 10, padding: "12px 16px", textAlign: "center" }}>
-                <div style={{ fontSize: 22, fontWeight: 700 }}>{selectedDoc.text_chunks}</div>
-                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>文本块</div>
-              </div>
-              <div style={{ flex: 1, background: "#f9fafb", borderRadius: 10, padding: "12px 16px", textAlign: "center" }}>
-                <div style={{ fontSize: 22, fontWeight: 700 }}>{selectedDoc.image_count}</div>
-                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>图片</div>
-              </div>
-              <div style={{ flex: 1, background: "#f9fafb", borderRadius: 10, padding: "12px 16px", textAlign: "center" }}>
-                <div style={{ fontSize: 22, fontWeight: 700 }}>{(selectedDoc.file_size / 1024 / 1024).toFixed(1)}</div>
-                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>MB</div>
-              </div>
-            </div>
-
-            <div>
-              <Text strong>状态</Text>
-              <Tag color={STATUS_MAP[selectedDoc.status]?.color} style={{ marginLeft: 8 }}>
-                {STATUS_MAP[selectedDoc.status]?.label}
-              </Tag>
-            </div>
-
-            {selectedDoc.cleaning_report && Object.keys(selectedDoc.cleaning_report).length > 0 && (
-              <div>
-                <Text strong>清理报告</Text>
-                <div style={{
-                  marginTop: 8, background: "#f0fdf4", borderRadius: 10,
-                  border: "1px solid #bbf7d0", padding: "12px 16px",
-                }}>
-                  {selectedDoc.cleaning_report.headers_removed > 0 && (
-                    <div>去除页眉/页脚: {selectedDoc.cleaning_report.headers_removed} 条</div>
-                  )}
-                  {selectedDoc.cleaning_report.noise_removed > 0 && (
-                    <div>去除噪声行: {selectedDoc.cleaning_report.noise_removed} 条</div>
-                  )}
-                  {selectedDoc.cleaning_report.paragraphs_merged > 0 && (
-                    <div>合并段落: {selectedDoc.cleaning_report.paragraphs_merged} 处</div>
-                  )}
-                  {selectedDoc.cleaning_report.duplicates_found > 0 && (
-                    <div style={{ color: "#ef4444" }}>发现重复: {selectedDoc.cleaning_report.duplicates_found} 处</div>
-                  )}
-                  {selectedDoc.status === "done" &&
-                    !selectedDoc.cleaning_report.headers_removed &&
-                    !selectedDoc.cleaning_report.noise_removed &&
-                    !selectedDoc.cleaning_report.paragraphs_merged && (
-                      <div style={{ color: "#6b7280" }}>无需清理，文档格式良好</div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {selectedDoc.error_message && (
-              <div style={{ background: "#fef2f2", borderRadius: 10, border: "1px solid #fecaca", padding: "12px 16px" }}>
-                <Text type="danger">{selectedDoc.error_message}</Text>
-              </div>
-            )}
-          </div>
-        )}
-      </Drawer>
-
-      <CrawlModal open={crawlOpen} onClose={() => setCrawlOpen(false)} onSuccess={fetchDocs} />
     </div>
   );
 }
+import { formatTimestamp } from '../services/timestamps';

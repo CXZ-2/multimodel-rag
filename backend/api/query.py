@@ -8,13 +8,30 @@ from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from backend.core import agents
+from backend.core.qa import agents
 from backend.models.schemas import QueryRequest, QueryResponse, SourceItem
-from backend.models.database import get_db
+from backend.models.database import get_db, async_session
+from backend.core.qa.citations import validate_citations
 from backend.models.conversations import Conversation, Message
 from backend.models.documents import Document
 
 router = APIRouter()
+
+
+class LockedStreamingResponse(StreamingResponse):
+    """锁覆盖整个 ASGI 响应，包括响应头发送失败和未开始迭代。"""
+    def __init__(self, *args, cleanup, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.cleanup = cleanup
+
+    async def __call__(self, scope, receive, send):
+        import anyio
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.cleanup()
+                await self.body_iterator.aclose()
 
 
 def _build_sources(results: list[dict], doc_names: dict[str, str]) -> list[SourceItem]:
@@ -26,14 +43,8 @@ def _build_sources(results: list[dict], doc_names: dict[str, str]) -> list[Sourc
                 type="text", index=i + 1,
                 content=r["text"], page=r["page"],
                 score=r.get("score", 0),
-                doc_name=doc_names.get(r.get("doc_id", ""), r.get("doc_id", "")),
-            ))
-        elif "image_path" in r:
-            sources.append(SourceItem(
-                type="image", index=i + 1,
-                image_url=r["image_path"], page=r["page"],
-                score=r.get("score", 0),
-                doc_name=doc_names.get(r.get("doc_id", ""), r.get("doc_id", "")),
+                doc_name=doc_names.get(r.get("doc_id", ""), r.get("doc_name") or r.get("doc_id", "")),
+                chunk_id=r.get("chunk_id"), metadata=r.get("metadata", {}),
             ))
     return sources
 
@@ -56,145 +67,178 @@ async def _resolve_doc_names(results: list[dict], db: AsyncSession) -> dict[str,
     return doc_names
 
 
+async def _conversation(req, db):
+    from fastapi import HTTPException
+    if not req.question.strip():
+        raise HTTPException(422, "请输入有效问题")
+    if not req.conversation_id:
+        return None, []
+    try:
+        identity = uuid.UUID(req.conversation_id)
+    except ValueError:
+        raise HTTPException(422, "会话编号无效")
+    conv = await db.get(Conversation, identity)
+    if conv is None:
+        raise HTTPException(404, "会话不存在")
+    from backend.core.conversations.conversation_history import load_history
+    return conv, await load_history(db, conv.id)
+
+
 @router.post("/query", response_model=QueryResponse)
 async def query(req: QueryRequest, db: AsyncSession = Depends(get_db)):
-    """多Agent: Router(LLM) → General Agent / RAG Agent(知识库)"""
-
-    # 加载最近对话历史 + 会话信息
-    history: list[dict] = []
-    conv = None
     if req.conversation_id:
-        from uuid import UUID as _UUID
-        stmt = (
-            select(Conversation)
-            .where(Conversation.id == _UUID(req.conversation_id))
-            .options(selectinload(Conversation.messages))
-        )
-        conv_result = await db.execute(stmt)
-        conv = conv_result.scalar_one_or_none()
-        if conv and conv.messages:
-            for msg in conv.messages[-6:]:
-                history.append({"role": msg.role, "content": msg.content[:200]})
-
-    result = agents.chat(req.question, image_base64=req.image_base64, history=history,
-                         conversation_id=req.conversation_id)
-    answer = result["answer"]
-    results = result["sources"]
-
-    doc_names = await _resolve_doc_names(results, db)
-    sources = _build_sources(results, doc_names)
-
-    # 保存消息到 PostgreSQL
-    if conv:
-        is_first_message = len(conv.messages) == 0
-
-        user_msg = Message(
-            id=uuid.uuid4(), conversation_id=conv.id, role="user",
-            content=req.question, image_base64=req.image_base64,
-        )
-        db.add(user_msg)
-        assistant_msg = Message(
-            id=uuid.uuid4(), conversation_id=conv.id, role="assistant",
-            content=answer,
-            sources=[s.model_dump() for s in sources],
-        )
-        db.add(assistant_msg)
-        if is_first_message:
-            conv.title = req.question[:50]
-        await db.commit()
-
-        # 短期记忆: 保存到 Redis
-        from backend.core.redis_client import add_conversation_turn
-        add_conversation_turn(str(conv.id), "user", req.question)
-        add_conversation_turn(str(conv.id), "assistant", answer[:500])
-
-        # 长期记忆: 每 8 轮触发一次异步提取
-        if len(conv.messages) >= 8 and len(conv.messages) % 4 == 0:
-            import json as _json
-            recent = [{"role": m.role, "content": m.content}
-                      for m in conv.messages[-20:]]
-            from backend.core.tasks import extract_conversation_memories
-            extract_conversation_memories.delay(
-                str(conv.id), _json.dumps(recent, ensure_ascii=False))
-
-    return QueryResponse(answer=answer, sources=sources)
+        try:
+            req.conversation_id = str(uuid.UUID(req.conversation_id))
+        except ValueError:
+            from fastapi import HTTPException
+            raise HTTPException(422, "会话编号无效")
+    from contextlib import AsyncExitStack
+    from backend.core.infrastructure.operation_lock import operation_lock, OperationBusy
+    from backend.core.conversations.conversation_history import save_turn
+    from fastapi import HTTPException
+    async with AsyncExitStack() as stack:
+        if req.conversation_id:
+            try:
+                await stack.enter_async_context(operation_lock("conversation", req.conversation_id))
+            except OperationBusy as exc:
+                raise HTTPException(409, str(exc))
+        conv, history = await _conversation(req, db)
+        try:
+            from backend.core.conversations.conversation_attachments import load_ready_attachments
+            attachments = await load_ready_attachments(db, req.conversation_id, require_all=False)
+            result = await asyncio.to_thread(agents.chat, req.question, image_base64=req.image_base64,
+                                             history=history, conversation_id=req.conversation_id,
+                                             **({"attachments": attachments} if attachments else {}))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        sources = _build_sources(result["sources"], await _resolve_doc_names(result["sources"], db))
+        try:
+            citation_check = validate_citations(result["answer"], len(sources))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+        if conv is not None:
+            await save_turn(db, conv, req.question, result["answer"], [s.model_dump() for s in sources], req.image_base64, result.get("rewrite"))
+        return QueryResponse(answer=result["answer"], sources=sources, rewrite=result.get("rewrite", {}), citation_check=citation_check)
 
 
 @router.post("/query/stream")
 async def query_stream(req: QueryRequest, db: AsyncSession = Depends(get_db)):
-    """SSE 流式问答 — agent → sources → token... → done"""
-
-    # 加载对话历史
-    history: list[dict] = []
-    conv_stream = None
     if req.conversation_id:
-        from uuid import UUID as _UUID
-        stmt = (
-            select(Conversation)
-            .where(Conversation.id == _UUID(req.conversation_id))
-            .options(selectinload(Conversation.messages))
-        )
-        conv_result = await db.execute(stmt)
-        conv_stream = conv_result.scalar_one_or_none()
-        if conv_stream and conv_stream.messages:
-            for msg in conv_stream.messages[-6:]:
-                history.append({"role": msg.role, "content": msg.content[:200]})
+        try:
+            req.conversation_id = str(uuid.UUID(req.conversation_id))
+        except ValueError:
+            from fastapi import HTTPException
+            raise HTTPException(422, "会话编号无效")
+    from contextlib import AsyncExitStack
+    from backend.core.infrastructure.operation_lock import operation_lock, OperationBusy
+    from backend.core.conversations.conversation_history import save_turn
+    from fastapi import HTTPException
+    stack = AsyncExitStack()
+    try:
+        if req.conversation_id:
+            await stack.enter_async_context(operation_lock("conversation", req.conversation_id))
+        conv, history = await _conversation(req, db)
+        from backend.core.conversations.conversation_attachments import load_ready_attachments
+        try:
+            attachments = await load_ready_attachments(db, req.conversation_id, require_all=False)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+    except OperationBusy as exc:
+        await stack.aclose()
+        raise HTTPException(409, str(exc))
+    except BaseException:
+        await stack.aclose()
+        raise
+
+    from backend.core.qa.generator import StreamControl
+    control = StreamControl()
+    step = None
+    cleanup_task = None
+    events = agents.chat_stream(req.question, req.image_base64, history=history,
+                                conversation_id=req.conversation_id, stream_control=control,
+                                **({"attachments": attachments} if attachments else {}))
+
+    async def cleanup():
+        nonlocal cleanup_task
+        async def release():
+            try:
+                await asyncio.to_thread(control.cancel)
+            except Exception:
+                pass
+            if step is not None:
+                try:
+                    await step
+                except Exception:
+                    pass
+            try:
+                events.close()
+            except AttributeError:
+                pass
+            await stack.aclose()
+        if cleanup_task is None:
+            cleanup_task = asyncio.create_task(release())
+        import anyio
+        with anyio.CancelScope(shield=True):
+            await asyncio.shield(cleanup_task)
 
     async def event_generator():
-        loop = asyncio.get_event_loop()
-
-        def _collect():
-            return list(agents.chat_stream(req.question, req.image_base64, history=history,
-                                           conversation_id=req.conversation_id))
-
-        events = await loop.run_in_executor(None, _collect)
-
+        nonlocal step
         full_answer = ""
         results = []
-        agent = ""
+        rewrite_record = {}
+        phase = "generation"
+        try:
+            async with async_session() as stream_db:
+                while True:
+                    step = asyncio.create_task(asyncio.to_thread(next, events, None))
+                    while not (await asyncio.wait({step}, timeout=15))[0]:
+                        # 保持长重排/模型等待期间的连接；不重启任务，也不把保活当成答案。
+                        yield 'event: status\ndata: "仍在处理本次问题，请稍候；可点击停止"\n\n'
+                    ev = await asyncio.shield(step)
+                    if ev is None:
+                        raise RuntimeError("回答流未正常结束")
+                    if ev["event"] == "done":
+                        break
+                    if ev["event"] == "token":
+                        full_answer += ev["data"]
+                    elif ev['event'] == 'answer_revision':
+                        # 最终文本为替换语义；保存、编号检查与客户端必须使用同一份答案。
+                        full_answer = ev['data']['answer']
+                    elif ev["event"] == "rewrite":
+                        rewrite_record = ev["data"]
+                    elif ev["event"] == "sources":
+                        results = ev["data"]
+                        names = await _resolve_doc_names(results, stream_db)
+                        ev = {"event": "sources", "data": [s.model_dump() for s in _build_sources(results, names)]}
+                    elif ev['event'] == 'status' and '核对结论' in ev['data']:
+                        phase = 'grounding'
+                    yield f"event: {ev['event']}\ndata: {json.dumps(ev['data'], ensure_ascii=False)}\n\n"
+                if control.cancelled.is_set():
+                    raise RuntimeError('回答已取消')
+                phase = "citation"
+                citation_check = validate_citations(full_answer, len(_build_sources(results, {})))
+                yield f"event: citation_check\ndata: {json.dumps(citation_check, ensure_ascii=False)}\n\n"
+                if conv is not None:
+                    phase = "save"
+                    stream_conv = await stream_db.get(Conversation, conv.id)
+                    if stream_conv is None:
+                        raise RuntimeError("会话在生成期间不存在")
+                    names = await _resolve_doc_names(results, stream_db)
+                    sources = _build_sources(results, names)
+                    if control.cancelled.is_set():
+                        raise RuntimeError('回答已取消')
+                    await save_turn(stream_db, stream_conv, req.question, full_answer, [s.model_dump() for s in sources], req.image_base64, rewrite_record)
+                yield 'event: done\ndata: ""\n\n'
+        except Exception as exc:
+            import logging
+            from backend.core.qa.generator import ModelResponseError
+            logging.getLogger("omnimind").exception("流式问答失败，阶段=%s", phase)
+            message = (str(exc) if isinstance(exc, (ValueError, ModelResponseError)) else
+                       "回答已生成，但会话保存失败，请重试；未计入完整轮次" if phase == "save" else
+                       "模型回答生成失败或连接中断，请重试；未计入完整轮次")
+            yield f"event: error\ndata: {json.dumps(message, ensure_ascii=False)}\n\n"
+        finally:
+            await cleanup()
 
-        for ev in events:
-            if ev["event"] == "token":
-                full_answer += ev["data"]
-            elif ev["event"] == "agent":
-                agent = ev["data"]
-            elif ev["event"] == "sources":
-                results = ev["data"]
-
-            yield f"event: {ev['event']}\ndata: {json.dumps(ev['data'], ensure_ascii=False)}\n\n"
-
-        # 流式结束后保存到数据库
-        if conv_stream and full_answer:
-            try:
-                is_first_message = len(conv_stream.messages) == 0
-
-                doc_names = await _resolve_doc_names(results, db)
-                sources = _build_sources(results, doc_names)
-
-                user_msg = Message(
-                    id=uuid.uuid4(), conversation_id=conv_stream.id, role="user",
-                    content=req.question, image_base64=req.image_base64,
-                )
-                db.add(user_msg)
-                assistant_msg = Message(
-                    id=uuid.uuid4(), conversation_id=conv_stream.id, role="assistant",
-                    content=full_answer,
-                    sources=[s.model_dump() for s in sources],
-                )
-                db.add(assistant_msg)
-                if is_first_message:
-                    conv_stream.title = req.question[:50]
-                await db.commit()
-            except Exception as e:
-                import logging
-                logging.getLogger("omnimind").error("流式对话保存失败: %s", e)
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return LockedStreamingResponse(event_generator(), cleanup=cleanup, media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})

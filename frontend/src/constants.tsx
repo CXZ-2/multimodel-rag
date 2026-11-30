@@ -1,12 +1,11 @@
 import type { ReactNode } from "react";
 import {
   SyncOutlined, CheckCircleOutlined, CloseCircleOutlined,
-  CloudUploadOutlined, PictureOutlined, SearchOutlined, DatabaseOutlined,
+  CloudUploadOutlined, SearchOutlined, DatabaseOutlined, ReloadOutlined,
 } from "@ant-design/icons";
 
 export const ROUTES = {
   UPLOAD: "/upload",
-  IMAGE_SEARCH: "/image-search",
   CHAT: "/chat",
   KNOWLEDGE: "/knowledge",
 } as const;
@@ -20,11 +19,14 @@ export const STATUS_MAP: Record<string, { color: string; icon: ReactNode; label:
   generating: { color: "processing", icon: <SyncOutlined spin />, label: "生成中" },
   done: { color: "success", icon: <CheckCircleOutlined />, label: "完成" },
   failed: { color: "error", icon: <CloseCircleOutlined />, label: "失败" },
+  dispatch_failed: { color: "error", icon: <CloseCircleOutlined />, label: "派发失败" },
+  needs_reindex: { color: "warning", icon: <ReloadOutlined />, label: "待重建" },
+  deleting: { color: "processing", icon: <SyncOutlined spin />, label: "正在删除" },
+  delete_failed: { color: "error", icon: <CloseCircleOutlined />, label: "删除失败" },
 };
 
 export const NAV_ITEMS = [
   { path: ROUTES.UPLOAD, icon: <CloudUploadOutlined className="sidebar-nav-icon" />, label: "文档上传" },
-  { path: ROUTES.IMAGE_SEARCH, icon: <PictureOutlined className="sidebar-nav-icon" />, label: "以图搜图" },
   { path: ROUTES.CHAT, icon: <SearchOutlined className="sidebar-nav-icon" />, label: "智能问答" },
   { path: ROUTES.KNOWLEDGE, icon: <DatabaseOutlined className="sidebar-nav-icon" />, label: "知识库管理" },
 ];

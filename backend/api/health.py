@@ -1,6 +1,8 @@
 """健康检查端点"""
 from fastapi import APIRouter
 from sqlalchemy import text
+from fastapi.responses import JSONResponse
+from backend.config import settings
 
 from backend.models.database import async_session
 
@@ -23,7 +25,7 @@ async def health():
     # Milvus — use separate alias to avoid disconnecting the app connection
     try:
         from pymilvus import connections
-        connections.connect("health_check", host="milvus-standalone", port=19530, timeout=5)
+        connections.connect("health_check", host=settings.MILVUS_HOST, port=settings.MILVUS_PORT, timeout=5)
         connections.disconnect("health_check")
         checks["milvus"] = "ok"
     except Exception as e:
@@ -32,13 +34,16 @@ async def health():
     # Redis
     try:
         import redis
-        r = redis.Redis(host="redis", port=6379, socket_connect_timeout=3)
-        r.ping()
-        r.close()
+        r = redis.from_url(settings.REDIS_URL, socket_connect_timeout=3)
+        try:
+            r.ping()
+        finally:
+            r.close()
         checks["redis"] = "ok"
     except Exception as e:
         checks["redis"] = f"error: {e}"
 
     all_ok = all(v == "ok" for v in checks.values())
     status_code = 200 if all_ok else 503
-    return {"status": "healthy" if all_ok else "degraded", "checks": checks}
+    return JSONResponse(status_code=status_code,
+                        content={"status": "healthy" if all_ok else "degraded", "checks": checks})
